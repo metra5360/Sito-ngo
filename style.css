@@ -35,3 +35,26 @@ tr.sel td,tbody tr:hover td{background:var(--gs)}
 .empty{text-align:center;color:var(--mu);padding:40px}
 .badge{display:inline-block;background:var(--gs);color:var(--gd);font-weight:700;border-radius:8px;padding:2px 10px;margin-bottom:8px}
 .row{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}
+/* ---- Auth / onboarding ---- */
+body.auth{grid-template-columns:1fr}body.auth #nav{display:none}
+body.auth #view{display:grid;place-items:center}
+.authbox{width:min(440px,92vw);animation:fade .3s}
+.authbox h1{color:var(--g)}.authbox label{display:block;font-weight:700;margin:12px 0 4px}
+.dots{display:flex;gap:6px;margin:16px 0}.dots i{width:28px;height:6px;border-radius:3px;background:var(--bd)}.dots i.on{background:var(--g)}
+.link{background:none;border:0;color:var(--gd);font:inherit;font-weight:700;cursor:pointer;padding:8px 0}
+#who{font-size:12px;color:var(--mu);text-align:center}#who button{display:block;margin:6px auto 0}
+/* ---- Learning ---- */
+.item{margin-bottom:10px}.item h3{margin:0 0 6px}.item p{margin:4px 0}.item .btn{margin-top:8px}
+#view>input{margin-bottom:12px;max-width:420px}
+.play{max-width:640px;animation:fade .25s}.play h2{margin:10px 0 16px}
+.prog{height:10px;background:var(--gs);border-radius:5px;overflow:hidden;margin-bottom:8px}.prog i{display:block;height:100%;background:var(--g);transition:width .3s}
+.opt,.tile{display:block;width:100%;text-align:left;border:2px solid var(--bd);background:#fff;border-radius:12px;padding:11px 14px;margin:6px 0;font:inherit;font-weight:600;cursor:pointer}
+.opt.on{border-color:var(--g);background:var(--gs)}
+.tile{display:inline-block;width:auto;margin:4px 4px 4px 0}.built{min-height:52px;border-bottom:2px solid var(--bd);margin-bottom:10px}
+.ok{color:var(--gd);font-weight:700}.bad{color:var(--rd);font-weight:700}#fb{margin-top:12px}
+@keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@media(max-width:900px){body{grid-template-columns:1fr;height:auto;min-height:100vh}#nav{flex-direction:row;flex-wrap:wrap;align-items:center;padding:10px}.logo{padding:0 10px}nav{display:flex;flex-wrap:wrap}nav button{width:auto}.split,.stats{grid-template-columns:1fr}}
+/* ---- Зв’язки та користувачі ---- */
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}.chip{background:var(--gs);color:var(--gd);font-weight:600;border-radius:999px;padding:3px 10px;cursor:pointer}.chip:hover{background:var(--rs);color:var(--rd)}
+details{margin:8px 0}summary{cursor:pointer;font-weight:700;color:var(--gd)}
+.uact{max-width:none;white-space:normal;cursor:default}.uact .btn{padding:6px 10px;margin:2px 4px 2px 0;font-size:12px}
