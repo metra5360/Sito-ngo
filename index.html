@@ -65,6 +65,8 @@ body.auth #view{display:grid;place-items:center}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}.chip{background:var(--gs);color:var(--gd);font-weight:600;border-radius:999px;padding:3px 10px;cursor:pointer}.chip:hover{background:var(--rs);color:var(--rd)}
 details{margin:8px 0}summary{cursor:pointer;font-weight:700;color:var(--gd)}
 .uact{max-width:none;white-space:normal;cursor:default}.uact .btn{padding:6px 10px;margin:2px 4px 2px 0;font-size:12px}
+#toast{position:fixed;right:20px;bottom:20px;max-width:360px;background:#fff;border:1px solid var(--bd);border-left:5px solid var(--g);border-radius:12px;padding:12px 16px;box-shadow:0 6px 24px #0002;opacity:0;pointer-events:none;transition:opacity .25s;z-index:9}
+#toast.on{opacity:1}#toast.bad{border-left-color:var(--rd);color:var(--rd)}
 </style>
 </head>
 <body class="auth">
@@ -90,7 +92,7 @@ const norm = s => String(s).trim().replace(/\s+/g, ' ').toLowerCase();
 /* ---------- 2. Сховище (localStorage) ---------- */
 const KEY = 'sitolingo.v2', SES = 'sitolingo.session';
 const CONTENT = ['words', 'wordCats', 'gramCats', 'rules', 'lessons', 'exercises', 'quests'];
-const blank = () => ({...Object.fromEntries(CONTENT.map(k => [k, []])), users: [], nid: 1});
+const blank = () => ({...Object.fromEntries(CONTENT.map(k => [k, []])), users: [], nid: 1, sync: {url: '', auto: true, lastOk: '', lastError: '', stats: null}});
 class Store {
   static load() { try { return {...blank(), ...JSON.parse(localStorage.getItem(KEY))}; } catch (e) { return blank(); } }
   static save() { try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) { alert('Не вдалося зберегти дані в браузері. Зробіть експорт JSON у Налаштуваннях.'); } }
@@ -98,6 +100,90 @@ class Store {
 }
 let db = Store.load(), me = null;
 const persist = () => Store.save();
+
+/* ---------- 2a. Синхронізація із зовнішнім словником ---------- */
+// Зовнішній JSON — головне джерело слів. Слова лише додаються й оновлюються (ніколи не видаляються),
+// локальні id зберігаються, тому прогрес і прив’язки уроків не втрачаються.
+// Локальна копія в localStorage і є офлайн-кешем останньої успішної синхронізації.
+function toast(msg, bad) {
+  let t = $('#toast'); if (!t) { t = document.createElement('div'); t.id = 'toast'; document.body.appendChild(t); }
+  t.textContent = msg; t.className = bad ? 'on bad' : 'on'; clearTimeout(toast.t); toast.t = setTimeout(() => { t.className = ''; }, 6000);
+}
+class Sync {
+  static busy = false; static started = false;
+  static ALIAS = {id: ['id', 'key'], word: ['word', 'sitono', 'sito', 'слово'], translation: ['translation', 'ukrainian', 'uk', 'переклад'],
+    category: ['category', 'categories', 'категорія'], pos: ['pos', 'type', 'partOfSpeech', 'частина мови'],
+    description: ['description', 'definition', 'опис'], examples: ['examples', 'example', 'приклади']};
+  static pick(o, f) {
+    for (const n of Sync.ALIAS[f]) {
+      let v = o[n]; if (Array.isArray(v)) v = f === 'category' ? v[0] : v.join(f === 'examples' ? '\n' : ', ');
+      if (v != null && typeof v !== 'object' && String(v).trim()) return String(v).trim();
+    }
+    return '';
+  }
+  static async fetchJson(url) {
+    if (!/^https?:\/\//i.test(url)) throw 'URL має починатися з http:// або https://';
+    const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 20000); let r;
+    try { r = await fetch(url, {cache: 'no-store', signal: ac.signal}); }
+    catch (e) { throw e.name === 'AbortError' ? 'Сервер не відповів за 20 секунд.' : navigator.onLine
+      ? 'Не вдалося отримати файл. Перевірте URL; також сервер має дозволяти запити з іншого сайту (CORS: заголовок Access-Control-Allow-Origin).'
+      : 'Немає з’єднання з інтернетом.'; }
+    finally { clearTimeout(timer); }
+    if (!r.ok) throw `Сервер повернув помилку ${r.status}.`;
+    try { return JSON.parse((await r.text()).replace(/^\uFEFF/, '')); } catch (e) { throw 'Файл не є коректним JSON.'; }
+  }
+  static parse(data) {   // валідація: нічого не змінює в базі
+    const list = Array.isArray(data) ? data : data && (data.words ?? data.entries ?? data.dictionary);
+    if (!Array.isArray(list)) throw 'Невірний формат: очікується масив слів або об’єкт {"words": [...]}.';
+    const seen = new Set(), items = []; let skipped = 0;
+    for (const o of list) {
+      const it = o && typeof o === 'object' ? Object.fromEntries(Object.keys(Sync.ALIAS).map(f => [f, Sync.pick(o, f)])) : null;
+      if (!it || !it.word || seen.has(norm(it.word))) { skipped++; continue; }
+      seen.add(norm(it.word)); items.push(it);
+    }
+    if (!items.length) throw 'У файлі немає жодного коректного слова (потрібне поле "word"). Словник не змінено.';
+    return {items, skipped};
+  }
+  static apply(items) {
+    const st = {added: 0, updated: 0, same: 0, cats: 0}, byKey = new Map(), byWord = new Map();
+    db.words.forEach(w => { if (w.extKey) byKey.set(w.extKey, w); byWord.set(norm(w.word), w); });
+    const catId = name => {
+      let c = db.wordCats.find(x => norm(x.name) === norm(name));
+      if (!c) { c = {id: db.nid++, name, description: ''}; db.wordCats.push(c); st.cats++; }
+      return c.id;
+    };
+    for (const it of items) {
+      const key = it.id ? 'id:' + it.id : 'w:' + norm(it.word);
+      const next = {word: it.word, translation: it.translation, pos: it.pos, description: it.description, examples: it.examples};
+      if (it.category) next.catId = catId(it.category);
+      let w = byKey.get(key) || byWord.get(norm(it.word));
+      if (!w) {
+        w = {id: db.nid++, word: '', translation: '', pos: '', catId: null, description: '', examples: ''};
+        Object.assign(w, next); db.words.push(w); st.added++;
+      } else {
+        const changed = Object.keys(next).filter(k => next[k] !== '' && next[k] !== w[k]);   // порожні поля джерела не стирають локальні
+        if (changed.length) { changed.forEach(k => { w[k] = next[k]; }); st.updated++; } else st.same++;
+      }
+      w.src = 'ext'; w.extKey = key; byKey.set(key, w); byWord.set(norm(w.word), w);
+    }
+    return st;
+  }
+  static refresh() { if (['sync', 'home', 'dictionary', 'learning'].includes(cur)) show(cur); }
+  static async run(manual = false) {
+    const S = db.sync; if (Sync.busy) return;
+    if (!S.url) { if (manual) toast('Спочатку вкажіть URL словника.', 1); return; }
+    Sync.busy = true; Sync.refresh();
+    try {
+      const {items, skipped} = Sync.parse(await Sync.fetchJson(S.url)), st = Sync.apply(items);
+      Object.assign(S, {lastOk: new Date().toISOString(), lastError: '', stats: {...st, skipped, total: items.length}}); persist();
+      if (manual || st.added || st.updated) toast(`Словник синхронізовано: нових — ${st.added}, оновлено — ${st.updated}.`);
+    } catch (e) {   // будь-яка помилка: локальний словник залишається без змін
+      S.lastError = `${new Date().toLocaleString('uk')} — ${typeof e === 'string' ? e : 'Несподівана помилка: ' + (e && e.message)}`; persist();
+      if (me && me.role === 'admin') toast('Синхронізація не вдалася. Локальний словник збережено без змін.', 1);
+    } finally { Sync.busy = false; Sync.refresh(); }
+  }
+  static auto() { if (Sync.started) return; Sync.started = true; if (db.sync.auto && db.sync.url) Sync.run(false); }
+}
 
 /* ---------- 3. Автентифікація (локальна; не є захистом від зловмисника) ---------- */
 class Auth {
@@ -371,6 +457,22 @@ function users(h) {   // адміністрування акаунтів
   };
 }
 
+function syncView(h) {
+  const S = db.sync, st = S.stats, fmt = iso => iso ? new Date(iso).toLocaleString('uk') : 'ще не було';
+  h.innerHTML = `<h1>Синхронізація словника</h1><p class="sub">Зовнішній словник — головне джерело слів. Нові слова додаються, змінені оновлюються; прогрес і прив’язки до уроків зберігаються.</p>
+    <div class="card" style="max-width:720px"><label><b>URL JSON-словника</b></label><input id="su" value="${esc(S.url)}" placeholder="https://…/dictionary.json">
+    <label style="display:flex;gap:8px;align-items:center;margin-top:10px"><input type="checkbox" id="sa" style="width:auto"${S.auto ? ' checked' : ''}> Синхронізувати автоматично під час запуску</label>
+    <div class="row"><button class="btn soft" id="ss">Зберегти</button><button class="btn" id="sn"${Sync.busy ? ' disabled' : ''}>${Sync.busy ? 'Синхронізація…' : 'Синхронізувати зараз'}</button></div></div>
+    <div class="stats" style="max-width:720px;margin-top:14px">${[['Нових слів', 'added'], ['Оновлено', 'updated'], ['Без змін', 'same']].map(([l, k]) => `<div class="card stat"><b>${st ? st[k] : '—'}</b><span>${l}</span></div>`).join('')}</div>
+    <div class="card" style="max-width:720px"><p style="margin-top:0"><b>Остання успішна синхронізація:</b> ${fmt(S.lastOk)}</p>
+    ${st ? `<p class="sub">Слів у файлі: ${st.total}${st.skipped ? ` · пропущено (некоректні або дублікати): ${st.skipped}` : ''}${st.cats ? ` · створено категорій: ${st.cats}` : ''}</p>` : ''}
+    <p class="sub">Слів у Sitołingo: ${db.words.length}. Слова, яких більше немає в джерелі, не видаляються.</p>
+    ${S.lastError ? `<p class="bad">Остання помилка: ${esc(S.lastError)}</p>` : ''}</div>`;
+  const saveCfg = () => { S.url = $('#su', h).value.trim(); S.auto = $('#sa', h).checked; persist(); };
+  $('#ss', h).onclick = () => { saveCfg(); toast('Налаштування збережено.'); };
+  $('#sn', h).onclick = () => { saveCfg(); Sync.run(true); };
+}
+
 function settings(h) {
   const adm = me.role === 'admin';
   h.innerHTML = `<h1>Налаштування</h1><div class="card" style="margin-top:14px;max-width:560px"><b>${esc(me.name)}</b> <span class="badge">${adm ? 'адміністратор' : 'учень'}</span><div class="row"><button class="btn soft" data-act="logout">Вийти з акаунта</button></div></div>` +
@@ -406,19 +508,20 @@ const SECTIONS = [   // [ключ, назва, іконка, екран, лиш�
   ['grammar','Граматика','🧩',h => browse(h, 'rules', 'Граматика', 'Правила, пояснення, приклади та винятки.')],
   ['lessons','Уроки','📚',tabTo('lessons'),1], ['exercises','Вправи','✏️',tabTo('exercises'),1],
   ['quests','Квести','🏆',h => browse(h, 'quests', 'Квести', 'Завдання та нагороди.')],
-  ['statistics','Статистика','📊',statistics], ['content','Редактор контенту','🛠️',content,1], ['users','Користувачі','👥',users,1], ['settings','Налаштування','⚙️',settings]
+  ['statistics','Статистика','📊',statistics], ['content','Редактор контенту','🛠️',content,1], ['users','Користувачі','👥',users,1], ['sync','Синхронізація','🔄',syncView,1], ['settings','Налаштування','⚙️',settings]
 ];
+let cur = 'home';
 const allowed = () => SECTIONS.filter(s => !s[4] || me.role === 'admin');
 function show(key) {
   const s = allowed().find(s => s[0] === key) || SECTIONS[0];
   $('nav').querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.go === s[0]));
-  s[3]($('#view')); $('#view').scrollTop = 0;
+  cur = s[0]; s[3]($('#view')); $('#view').scrollTop = 0;
 }
 function start() {
   document.body.classList.remove('auth');
   $('nav').innerHTML = allowed().map(([k, n, i]) => `<button data-go="${k}">${i}&nbsp; ${n}</button>`).join('');
   $('#who').innerHTML = `${esc(me.name)} · ${me.role === 'admin' ? 'адміністратор' : 'учень'}<button class="btn soft" data-act="logout">Вийти</button>`;
-  show('home');
+  show('home'); Sync.auto();
 }
 function boot() {
   me = db.users.find(u => u.id == localStorage.getItem(SES)) || null;
